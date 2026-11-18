@@ -3,18 +3,43 @@ from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, patch
 
-from telegram import InlineKeyboardMarkup
+from telegram import InlineKeyboardMarkup, ReplyKeyboardRemove
 from telegram.error import BadRequest
 
 from modules.tasks.handlers import (
     daily_staff_job,
     export_warehouse_tasks_for_date,
+    remove_warehouse_task_reply_keyboard,
     send_or_edit_task_message,
     warehouse_tasks_inline_keyboard,
 )
 
 
 class MorningWarehouseRoutingTests(IsolatedAsyncioTestCase):
+    async def test_legacy_keyboard_is_removed_from_warehouse_topic(self):
+        cleanup_message = SimpleNamespace(message_id=77)
+        context = SimpleNamespace(
+            bot=SimpleNamespace(
+                send_message=AsyncMock(return_value=cleanup_message),
+                delete_message=AsyncMock(),
+            )
+        )
+
+        with (
+            patch("modules.tasks.handlers.GROUP_CHAT_ID", "-100123"),
+            patch("modules.tasks.handlers.WAREHOUSE_MAIN_TOPIC", "456"),
+        ):
+            await remove_warehouse_task_reply_keyboard(context)
+
+        call = context.bot.send_message.await_args
+        self.assertEqual(call.kwargs["chat_id"], -100123)
+        self.assertEqual(call.kwargs["message_thread_id"], 456)
+        self.assertIsInstance(call.kwargs["reply_markup"], ReplyKeyboardRemove)
+        context.bot.delete_message.assert_awaited_once_with(
+            chat_id=-100123,
+            message_id=77,
+        )
+
     def test_warehouse_task_controls_are_inline_buttons_attached_to_message(self):
         keyboard = warehouse_tasks_inline_keyboard([
             {
@@ -192,6 +217,10 @@ class MorningWarehouseRoutingTests(IsolatedAsyncioTestCase):
             patch("modules.tasks.handlers.format_warehouse_tasks_message", return_value="Задачи"),
             patch("modules.tasks.handlers.warehouse_tasks_inline_keyboard", return_value="keyboard"),
             patch(
+                "modules.tasks.handlers.remove_warehouse_task_reply_keyboard",
+                new=AsyncMock(),
+            ) as remove_keyboard,
+            patch(
                 "modules.tasks.handlers.send_or_edit_task_message",
                 new=AsyncMock(return_value="отправлено"),
             ) as send_message,
@@ -199,6 +228,7 @@ class MorningWarehouseRoutingTests(IsolatedAsyncioTestCase):
             status = await export_warehouse_tasks_for_date(context, day)
 
         self.assertEqual(status, "отправлено")
+        remove_keyboard.assert_awaited_once_with(context)
         send_message.assert_awaited_once_with(
             context,
             day,

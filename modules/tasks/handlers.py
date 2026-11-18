@@ -6,6 +6,7 @@ from telegram import (
     InlineKeyboardButton as TelegramInlineKeyboardButton,
     InlineKeyboardMarkup as TelegramInlineKeyboardMarkup,
     InputFile,
+    ReplyKeyboardRemove,
     Update,
 )
 from core.reply_callback import InlineKeyboardButton, InlineKeyboardMarkup
@@ -1416,9 +1417,31 @@ async def send_or_edit_task_message(context, day, export_type, chat_id, thread_i
     return "отправлено"
 
 
+async def remove_warehouse_task_reply_keyboard(context):
+    """Remove the legacy persistent task keyboard below Telegram's input field."""
+    try:
+        cleanup_message = await context.bot.send_message(
+            chat_id=int(GROUP_CHAT_ID),
+            message_thread_id=int(WAREHOUSE_MAIN_TOPIC),
+            text="Кнопки выполнения задач находятся в сообщении с задачами.",
+            reply_markup=ReplyKeyboardRemove(),
+        )
+        try:
+            await context.bot.delete_message(
+                chat_id=int(GROUP_CHAT_ID),
+                message_id=cleanup_message.message_id,
+            )
+        except Exception:
+            logging.debug("Не удалось удалить служебное сообщение снятия клавиатуры", exc_info=True)
+    except Exception:
+        # A stale client keyboard must not prevent the actual task list export.
+        logging.warning("Не удалось снять старую клавиатуру задач в теме склада", exc_info=True)
+
+
 async def export_warehouse_tasks_for_date(context, day):
     if not GROUP_CHAT_ID or not WAREHOUSE_MAIN_TOPIC:
         return "не настроены GROUP_CHAT_ID или WAREHOUSE_MAIN_TOPIC"
+    await remove_warehouse_task_reply_keyboard(context)
     materialize_templates_for_date(day)
     assign_working_employees_to_unassigned_template_tasks(day)
     tasks = get_tasks_by_date(day)
