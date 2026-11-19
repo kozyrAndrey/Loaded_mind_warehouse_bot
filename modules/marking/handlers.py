@@ -12,8 +12,10 @@ from core.keyboards import build_marking_menu_keyboard
 from modules.marking.catalog_import import CatalogImportError, parse_catalog_file
 from modules.marking.duplicate_chz import (
     DuplicateChzError,
-    create_duplicate_chz_75x120_pdf,
-    create_duplicate_chz_pdf,
+    create_duplicate_chz_batch_pdf,
+    normalize_chz_text,
+    require_large_label_requisites,
+    to_bwipp_gs1_data,
 )
 from modules.marking.export import (
     TrendExportValidationError,
@@ -60,6 +62,19 @@ def marking_cancel_keyboard():
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("❌ Отмена", callback_data="marking:cancel")],
     ])
+
+
+def duplicate_chz_keyboard(has_codes=False):
+    rows = []
+    if has_codes:
+        rows.append([
+            InlineKeyboardButton(
+                "✅ Сформировать один PDF",
+                callback_data="marking:duplicate_chz:generate",
+            )
+        ])
+    rows.append([InlineKeyboardButton("❌ Отмена", callback_data="marking:cancel")])
+    return InlineKeyboardMarkup(rows)
 
 
 def trend_back_keyboard(target):
@@ -872,12 +887,14 @@ async def duplicate_chz_start(update: Update, context: ContextTypes.DEFAULT_TYPE
     await query.answer()
     is_large_label = query.data == "marking:duplicate_chz_75x120"
     context.user_data["marking_duplicate_chz_size"] = "75x120" if is_large_label else "58x40"
+    context.user_data["marking_duplicate_chz_items"] = []
 
     await query.edit_message_text(
         f"Дубликат ЧЗ {'75×120' if is_large_label else '58×40'} мм.\n\n"
-        "Пришлите полный код ЧЗ текстом.\n\n"
+        "Присылайте полные коды ЧЗ по одному — каждый отдельным сообщением. "
+        "Когда добавите все коды, нажмите «Сформировать один PDF».\n\n"
         "Если в коде есть разделитель GS, можно вставить его как <GS> или \\x1d.",
-        reply_markup=marking_cancel_keyboard(),
+        reply_markup=duplicate_chz_keyboard(),
     )
     return MARKING_DUPLICATE_CHZ_CODE
 
@@ -885,44 +902,83 @@ async def duplicate_chz_start(update: Update, context: ContextTypes.DEFAULT_TYPE
 async def duplicate_chz_code_received(update: Update, context: ContextTypes.DEFAULT_TYPE):
     raw_code = (update.message.text or "").strip()
     if not raw_code:
-        await update.message.reply_text("Пришлите непустой полный код ЧЗ.", reply_markup=marking_cancel_keyboard())
+        await update.message.reply_text("Пришлите непустой полный код ЧЗ.", reply_markup=duplicate_chz_keyboard())
         return MARKING_DUPLICATE_CHZ_CODE
 
-    status_message = await update.message.reply_text("Готовлю дубликат ЧЗ...")
+    items = context.user_data.setdefault("marking_duplicate_chz_items", [])
+    normalized_code = normalize_chz_text(raw_code)
+    if any(normalize_chz_text(item["raw_code"]) == normalized_code for item in items):
+        await update.message.reply_text(
+            f"Этот код уже добавлен. Всего кодов: {len(items)}.",
+            reply_markup=duplicate_chz_keyboard(has_codes=bool(items)),
+        )
+        return MARKING_DUPLICATE_CHZ_CODE
 
+    try:
+        to_bwipp_gs1_data(raw_code)
+        product_info = find_marking_product_info(raw_code)
+        label_size = context.user_data.get("marking_duplicate_chz_size", "58x40")
+        if label_size == "75x120":
+            if not product_info:
+                raise DuplicateChzError(
+                    "Не нашёл товар по GTIN кода ЧЗ в МойСклад. "
+                    "Проверьте штрихкод товара и повторите попытку."
+                )
+            require_large_label_requisites(product_info)
+    except (DuplicateChzError, MoySkladError) as error:
+        await update.message.reply_text(
+            f"Код не добавлен: {error}\n\nУже добавлено кодов: {len(items)}.",
+            reply_markup=duplicate_chz_keyboard(has_codes=bool(items)),
+        )
+        return MARKING_DUPLICATE_CHZ_CODE
+
+    items.append({"raw_code": raw_code, "product_info": product_info})
+    await update.message.reply_text(
+        f"Код добавлен ✅\nВсего кодов: {len(items)}.\n\n"
+        "Отправьте следующий код или сформируйте файл.",
+        reply_markup=duplicate_chz_keyboard(has_codes=True),
+    )
+    return MARKING_DUPLICATE_CHZ_CODE
+
+
+async def duplicate_chz_generate(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    items = context.user_data.get("marking_duplicate_chz_items") or []
+    if not items:
+        await query.edit_message_text(
+            "Сначала пришлите хотя бы один полный код ЧЗ.",
+            reply_markup=duplicate_chz_keyboard(),
+        )
+        return MARKING_DUPLICATE_CHZ_CODE
+
+    status_message = await query.edit_message_text(
+        f"Готовлю один PDF. Этикеток: {len(items)}..."
+    )
     with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp:
         path = tmp.name
 
     try:
-        product_info = find_marking_product_info(raw_code)
         label_size = context.user_data.get("marking_duplicate_chz_size", "58x40")
-        if label_size == "75x120" and not product_info:
-            raise DuplicateChzError(
-                "Не нашёл товар по GTIN кода ЧЗ в МойСклад. "
-                "Проверьте штрихкод товара и повторите попытку."
-            )
-        create_pdf = create_duplicate_chz_75x120_pdf if label_size == "75x120" else create_duplicate_chz_pdf
-        create_pdf(raw_code, path, product_info=product_info)
+        await asyncio.to_thread(
+            create_duplicate_chz_batch_pdf,
+            items,
+            path,
+            label_size,
+        )
         with open(path, "rb") as file:
             await context.bot.send_document(
                 chat_id=update.effective_chat.id,
                 document=file,
                 filename=f"duplicate_chz_{label_size}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.pdf",
-                caption=f"Дубликат ЧЗ {label_size.replace('x', '×')} мм ✅",
+                caption=(
+                    f"Дубликаты ЧЗ {label_size.replace('x', '×')} мм ✅\n"
+                    f"Этикеток: {len(items)}"
+                ),
             )
     except DuplicateChzError as error:
         await finish_status_message(
             update, context, status_message, str(error), marking_menu_keyboard(update)
-        )
-        return ConversationHandler.END
-    except MoySkladError as error:
-        logging.exception("Ошибка поиска товара для этикетки ЧЗ в МойСклад")
-        await finish_status_message(
-            update,
-            context,
-            status_message,
-            f"Не удалось получить товар из МойСклад: {error}",
-            marking_menu_keyboard(update),
         )
         return ConversationHandler.END
     except Exception as error:
@@ -937,12 +993,13 @@ async def duplicate_chz_code_received(update: Update, context: ContextTypes.DEFA
         return ConversationHandler.END
     finally:
         remove_temporary_file(path, "PDF дубликата ЧЗ")
+        clear_duplicate_chz_context(context)
 
     await finish_status_message(
         update,
         context,
         status_message,
-        "Дубликат ЧЗ сформирован ✅",
+        f"Дубликаты ЧЗ сформированы ✅\nЭтикеток: {len(items)}.",
         marking_menu_keyboard(update),
     )
     return ConversationHandler.END
@@ -951,6 +1008,7 @@ async def duplicate_chz_code_received(update: Update, context: ContextTypes.DEFA
 async def marking_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     clear_catalog_context(context)
     clear_trend_export_context(context)
+    clear_duplicate_chz_context(context)
     query = update.callback_query
     if query:
         await query.answer()
@@ -978,6 +1036,11 @@ def clear_trend_export_context(context):
         "marking_trend_pending_unmarked_id",
     ):
         context.user_data.pop(key, None)
+
+
+def clear_duplicate_chz_context(context):
+    context.user_data.pop("marking_duplicate_chz_size", None)
+    context.user_data.pop("marking_duplicate_chz_items", None)
 
 
 def remove_temporary_file(path, description):
@@ -1062,6 +1125,10 @@ def get_marking_handlers():
             ],
             MARKING_DUPLICATE_CHZ_CODE: [
                 MessageHandler(filters.TEXT & ~filters.COMMAND, duplicate_chz_code_received),
+                CallbackQueryHandler(
+                    duplicate_chz_generate,
+                    pattern=r"^marking:duplicate_chz:generate$",
+                ),
                 CallbackQueryHandler(marking_cancel, pattern=r"^marking:cancel$"),
             ],
             MARKING_CATALOG_MENU: [

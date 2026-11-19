@@ -1,4 +1,5 @@
 import re
+import tempfile
 from pathlib import Path
 
 GROUP_SEPARATOR = "\x1d"
@@ -322,6 +323,38 @@ def create_duplicate_chz_75x120_pdf(raw_code, output_path, product_info=None):
             image_path.unlink()
         except OSError:
             pass
+
+    return output_path
+
+
+def create_duplicate_chz_batch_pdf(items, output_path, label_size="58x40"):
+    """Create one multi-page PDF containing a label for every supplied CHZ code."""
+    try:
+        from pypdf import PdfReader, PdfWriter
+    except ModuleNotFoundError as error:
+        raise DuplicateChzError(
+            "Не установлена библиотека для объединения PDF. Установите зависимости из requirements.txt."
+        ) from error
+
+    items = list(items or [])
+    if not items:
+        raise DuplicateChzError("Не добавлено ни одного кода ЧЗ.")
+
+    create_pdf = create_duplicate_chz_75x120_pdf if label_size == "75x120" else create_duplicate_chz_pdf
+    output_path = Path(output_path)
+    writer = PdfWriter()
+
+    with tempfile.TemporaryDirectory(prefix="duplicate_chz_") as temp_dir:
+        for index, item in enumerate(items, start=1):
+            raw_code = item["raw_code"]
+            page_path = Path(temp_dir) / f"label_{index}.pdf"
+            create_pdf(raw_code, page_path, product_info=item.get("product_info"))
+            reader = PdfReader(str(page_path))
+            for page in reader.pages:
+                writer.add_page(page)
+
+        with output_path.open("wb") as output_file:
+            writer.write(output_file)
 
     return output_path
 

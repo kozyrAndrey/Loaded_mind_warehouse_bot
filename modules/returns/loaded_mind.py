@@ -8,6 +8,7 @@ from core.reply_callback import InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import CallbackQueryHandler, ConversationHandler, MessageHandler, filters
 
 from config import GROUP_CHAT_ID, RETURNS_TOPIC_ID, SUPPORT_MANAGER_MENTION
+from core.keyboards import build_returns_menu_keyboard
 from modules.marking.duplicate_chz import DuplicateChzError, extract_short_marking_code
 from modules.moysklad.search import compact_product_name, search_products
 from modules.payroll.google_sheets import find_employee_for_telegram_user, get_employees
@@ -28,8 +29,11 @@ CONDITIONS = {
 }
 
 def nav_keyboard(extra=None):
-    rows = extra or []
-    rows.append([InlineKeyboardButton("❌ Отмена", callback_data="lmret:cancel")])
+    rows = list(extra or [])
+    rows.append([
+        InlineKeyboardButton("⬅️ Назад", callback_data="lmret:back"),
+        InlineKeyboardButton("❌ Отмена", callback_data="lmret:cancel"),
+    ])
     return InlineKeyboardMarkup(rows)
 
 
@@ -76,7 +80,7 @@ async def start(update, context):
 
 async def photo(update, context):
     if not update.message.photo:
-        await update.message.reply_text("Нужно фото документа.")
+        await update.message.reply_text("Нужно фото документа.", reply_markup=nav_keyboard())
         return PHOTO
     file_id = update.message.photo[-1].file_id
     data(context)["photo_ids"].append(file_id)
@@ -89,6 +93,7 @@ async def photo(update, context):
 
 async def edit_counterparty(update, context):
     await update.callback_query.answer()
+    data(context)["edit_return"] = "review"
     await update.callback_query.edit_message_text(
         "Введите правильное ФИО контрагента:", reply_markup=nav_keyboard()
     )
@@ -97,6 +102,7 @@ async def edit_counterparty(update, context):
 
 async def edit_track(update, context):
     await update.callback_query.answer()
+    data(context)["edit_return"] = "review"
     await update.callback_query.edit_message_text(
         "Введите правильный трек-номер СДЭК цифрами:", reply_markup=nav_keyboard()
     )
@@ -105,6 +111,7 @@ async def edit_track(update, context):
 
 async def edit_order(update, context):
     await update.callback_query.answer()
+    data(context)["edit_return"] = "review"
     await update.callback_query.edit_message_text(
         "Введите номер заказа с этикетки:", reply_markup=nav_keyboard()
     )
@@ -133,9 +140,12 @@ async def label_missing(update, context):
 async def counterparty(update, context):
     value = (update.message.text or "").strip()
     if len(value) < 2:
-        await update.message.reply_text("Введите ФИО контрагента.")
+        await update.message.reply_text("Введите ФИО контрагента.", reply_markup=nav_keyboard())
         return COUNTERPARTY
     data(context)["counterparty"] = value
+    if data(context).pop("edit_return", None) == "review":
+        await update.message.reply_text(review_text(data(context)), reply_markup=review_keyboard(data(context)))
+        return REVIEW
     if data(context)["return_type"] == "cdek" and not data(context).get("track_number"):
         await update.message.reply_text(
             "Введите номер накладной СДЭК цифрами:",
@@ -152,9 +162,10 @@ async def counterparty(update, context):
 async def track(update, context):
     value = (update.message.text or "").strip()
     if not value.isdecimal():
-        await update.message.reply_text("Трек-номер должен содержать только цифры.")
+        await update.message.reply_text("Трек-номер должен содержать только цифры.", reply_markup=nav_keyboard())
         return TRACK
     data(context)["track_number"] = value
+    data(context).pop("edit_return", None)
     await update.message.reply_text(review_text(data(context)), reply_markup=review_keyboard(data(context)))
     return REVIEW
 
@@ -162,9 +173,10 @@ async def track(update, context):
 async def order_number(update, context):
     value = (update.message.text or "").strip()
     if not 3 <= len(value) <= 50:
-        await update.message.reply_text("Введите номер заказа (3–50 символов).")
+        await update.message.reply_text("Введите номер заказа (3–50 символов).", reply_markup=nav_keyboard())
         return ORDER_NUMBER
     data(context)["order_number"] = value
+    data(context).pop("edit_return", None)
     await update.message.reply_text(review_text(data(context)), reply_markup=review_keyboard(data(context)))
     return REVIEW
 
@@ -172,7 +184,7 @@ async def order_number(update, context):
 async def count(update, context):
     value = (update.message.text or "").strip()
     if not value.isdecimal() or not 1 <= int(value) <= 30:
-        await update.message.reply_text("Введите количество от 1 до 30.")
+        await update.message.reply_text("Введите количество от 1 до 30.", reply_markup=nav_keyboard())
         return COUNT
     data(context)["total"] = int(value)
     await update.message.reply_text("Товар 1: отсканируйте штрихкод/ЧЗ или введите название из МойСклад.", reply_markup=nav_keyboard())
@@ -184,10 +196,10 @@ async def search(update, context):
         products = await asyncio.to_thread(search_products, update.message.text)
     except Exception:
         logging.exception("Ошибка поиска товара возврата")
-        await update.message.reply_text("Не удалось найти товар. Попробуйте ещё раз.")
+        await update.message.reply_text("Не удалось найти товар. Попробуйте ещё раз.", reply_markup=nav_keyboard())
         return SEARCH
     if not products:
-        await update.message.reply_text("Товар не найден. Попробуйте другой запрос.")
+        await update.message.reply_text("Товар не найден. Попробуйте другой запрос.", reply_markup=nav_keyboard())
         return SEARCH
     data(context)["results"] = products
     buttons = [[InlineKeyboardButton(p["display_name"][:60], callback_data=f"lmret:product:{i}")]
@@ -219,6 +231,11 @@ async def condition(update, context):
     if key not in CONDITIONS:
         return CONDITION
     current = data(context)["current"]
+    for field in (
+        "condition_key", "condition_label", "chz_photo_file_id", "chz_code_full",
+        "chz_code_short", "chz_status", "extra_photo_file_id", "condition_comment",
+    ):
+        current.pop(field, None)
     current["condition_key"] = key
     current["condition_label"] = CONDITIONS[key]
     if key == "normal":
@@ -233,7 +250,10 @@ async def condition(update, context):
 
 async def chz_photo(update, context):
     if not update.message.photo:
-        await update.message.reply_text("Отправьте фото ЧЗ или нажмите «ЧЗ нет».")
+        await update.message.reply_text(
+            "Отправьте фото ЧЗ или нажмите «ЧЗ нет».",
+            reply_markup=nav_keyboard([[InlineKeyboardButton("ЧЗ нет", callback_data="lmret:chz_missing")]]),
+        )
         return CHZ_PHOTO
     current = data(context)["current"]
     current["chz_photo_file_id"] = update.message.photo[-1].file_id
@@ -252,7 +272,7 @@ async def chz_code(update, context):
     try:
         short = extract_short_marking_code(raw)
     except DuplicateChzError as error:
-        await update.message.reply_text(str(error))
+        await update.message.reply_text(str(error), reply_markup=nav_keyboard())
         return CHZ_CODE
     current = data(context)["current"]
     current["chz_code_full"] = raw
@@ -263,7 +283,7 @@ async def chz_code(update, context):
 
 async def extra_photo(update, context):
     if not update.message.photo:
-        await update.message.reply_text("Для этого состояния нужно фото товара.")
+        await update.message.reply_text("Для этого состояния нужно фото товара.", reply_markup=nav_keyboard())
         return EXTRA_PHOTO
     data(context)["current"]["extra_photo_file_id"] = update.message.photo[-1].file_id
     await update.message.reply_text("Добавьте комментарий к состоянию товара:", reply_markup=nav_keyboard())
@@ -273,7 +293,7 @@ async def extra_photo(update, context):
 async def comment(update, context):
     value = (update.message.text or "").strip()
     if not value:
-        await update.message.reply_text("Комментарий обязателен.")
+        await update.message.reply_text("Комментарий обязателен.", reply_markup=nav_keyboard())
         return COMMENT
     data(context)["current"]["condition_comment"] = value
     return await finish_item(update.message, context)
@@ -386,6 +406,170 @@ async def finish_item(message, context):
     return CONFIRM
 
 
+def condition_buttons():
+    return [
+        [InlineKeyboardButton(label.capitalize(), callback_data=f"lmret:condition:{key}")]
+        for key, label in CONDITIONS.items()
+    ]
+
+
+async def back_from_photo(update, context):
+    query = update.callback_query
+    await query.answer()
+    context.user_data.pop("lm_return", None)
+    await query.edit_message_text("↩️ Возвраты:", reply_markup=build_returns_menu_keyboard())
+    return ConversationHandler.END
+
+
+async def back_from_counterparty(update, context):
+    query = update.callback_query
+    await query.answer()
+    value = data(context)
+    if value.pop("edit_return", None) == "review":
+        await query.edit_message_text(review_text(value), reply_markup=review_keyboard(value))
+        return REVIEW
+    value.pop("counterparty", None)
+    value["photo_ids"] = []
+    value.pop("label_status", None)
+    prompt = "Пришлите фото накладной." if value["return_type"] == "cdek" else "Пришлите фото этикетки возврата."
+    extra = [[InlineKeyboardButton("Этикетки нет", callback_data="lmret:label_missing")]] if value["return_type"] == "showroom" else []
+    await query.edit_message_text(prompt, reply_markup=nav_keyboard(extra))
+    return PHOTO
+
+
+async def back_from_track(update, context):
+    query = update.callback_query
+    await query.answer()
+    value = data(context)
+    if value.pop("edit_return", None) == "review":
+        await query.edit_message_text(review_text(value), reply_markup=review_keyboard(value))
+        return REVIEW
+    value.pop("track_number", None)
+    await query.edit_message_text("Введите ФИО контрагента:", reply_markup=nav_keyboard())
+    return COUNTERPARTY
+
+
+async def back_from_order(update, context):
+    query = update.callback_query
+    await query.answer()
+    value = data(context)
+    value.pop("edit_return", None)
+    await query.edit_message_text(review_text(value), reply_markup=review_keyboard(value))
+    return REVIEW
+
+
+async def back_from_review(update, context):
+    query = update.callback_query
+    await query.answer()
+    value = data(context)
+    if value["return_type"] == "cdek":
+        await query.edit_message_text("Введите номер накладной СДЭК цифрами:", reply_markup=nav_keyboard())
+        return TRACK
+    await query.edit_message_text("Введите ФИО контрагента:", reply_markup=nav_keyboard())
+    return COUNTERPARTY
+
+
+async def back_from_count(update, context):
+    query = update.callback_query
+    await query.answer()
+    value = data(context)
+    await query.edit_message_text(review_text(value), reply_markup=review_keyboard(value))
+    return REVIEW
+
+
+async def back_from_search(update, context):
+    query = update.callback_query
+    await query.answer()
+    value = data(context)
+    if value.get("items"):
+        value["current"] = value["items"].pop()
+        await query.edit_message_text(
+            f"{value['current']['product_name']}\nВыберите состояние:",
+            reply_markup=nav_keyboard(condition_buttons()),
+        )
+        return CONDITION
+    value.pop("total", None)
+    await query.edit_message_text("Сколько товаров в возврате?", reply_markup=nav_keyboard())
+    return COUNT
+
+
+async def back_from_product(update, context):
+    query = update.callback_query
+    await query.answer()
+    data(context).pop("current", None)
+    await query.edit_message_text(
+        "Отсканируйте штрихкод/ЧЗ или введите название товара заново.",
+        reply_markup=nav_keyboard(),
+    )
+    return SEARCH
+
+
+async def back_from_condition(update, context):
+    query = update.callback_query
+    await query.answer()
+    value = data(context)
+    value["current"] = {}
+    products = value.get("results") or []
+    buttons = [
+        [InlineKeyboardButton(product["display_name"][:60], callback_data=f"lmret:product:{index}")]
+        for index, product in enumerate(products)
+    ]
+    if not buttons:
+        await query.edit_message_text("Введите название товара заново.", reply_markup=nav_keyboard())
+        return SEARCH
+    await query.edit_message_text("Выберите товар:", reply_markup=nav_keyboard(buttons))
+    return PRODUCT
+
+
+async def back_to_condition(update, context):
+    query = update.callback_query
+    await query.answer()
+    current = data(context)["current"]
+    for key in (
+        "condition_key", "condition_label", "chz_photo_file_id", "chz_code_full",
+        "chz_code_short", "chz_status", "extra_photo_file_id", "condition_comment",
+    ):
+        current.pop(key, None)
+    await query.edit_message_text(
+        f"{current.get('product_name', 'Товар')}\nВыберите состояние:",
+        reply_markup=nav_keyboard(condition_buttons()),
+    )
+    return CONDITION
+
+
+async def back_from_chz_code(update, context):
+    query = update.callback_query
+    await query.answer()
+    current = data(context)["current"]
+    current.pop("chz_photo_file_id", None)
+    await query.edit_message_text(
+        "Отправьте фото ЧЗ на товаре или нажмите «ЧЗ нет».",
+        reply_markup=nav_keyboard([[InlineKeyboardButton("ЧЗ нет", callback_data="lmret:chz_missing")]]),
+    )
+    return CHZ_PHOTO
+
+
+async def back_from_comment(update, context):
+    query = update.callback_query
+    await query.answer()
+    data(context)["current"].pop("extra_photo_file_id", None)
+    await query.edit_message_text("Отправьте дополнительное фото проблемного товара.", reply_markup=nav_keyboard())
+    return EXTRA_PHOTO
+
+
+async def back_from_confirm(update, context):
+    query = update.callback_query
+    await query.answer()
+    value = data(context)
+    if value.get("items"):
+        value["current"] = value["items"].pop()
+    await query.edit_message_text(
+        f"{value['current'].get('product_name', 'Товар')}\nВыберите состояние:",
+        reply_markup=nav_keyboard(condition_buttons()),
+    )
+    return CONDITION
+
+
 async def save(update, context):
     query = update.callback_query
     await query.answer()
@@ -434,34 +618,39 @@ async def save(update, context):
 async def cancel(update, context):
     await update.callback_query.answer()
     context.user_data.pop("lm_return", None)
-    await update.callback_query.edit_message_text("Возврат отменён.")
+    await update.callback_query.edit_message_text(
+        "Возврат отменён. Выберите действие:",
+        reply_markup=build_returns_menu_keyboard(),
+    )
     return ConversationHandler.END
 
 
 def get_loaded_mind_returns_handler():
     stop = CallbackQueryHandler(cancel, pattern=r"^lmret:cancel$")
+    back = lambda callback: CallbackQueryHandler(callback, pattern=r"^lmret:back$")
     return ConversationHandler(
         entry_points=[CallbackQueryHandler(start, pattern=r"^menu:return:(cdek|showroom)$")],
         states={
-            PHOTO: [MessageHandler(filters.PHOTO, photo), CallbackQueryHandler(label_missing, pattern=r"^lmret:label_missing$"), stop],
+            PHOTO: [MessageHandler(filters.PHOTO, photo), CallbackQueryHandler(label_missing, pattern=r"^lmret:label_missing$"), back(back_from_photo), stop],
             REVIEW: [
                 CallbackQueryHandler(review_confirm, pattern=r"^lmret:review_confirm$"),
                 CallbackQueryHandler(edit_counterparty, pattern=r"^lmret:edit_counterparty$"),
                 CallbackQueryHandler(edit_track, pattern=r"^lmret:edit_track$"), stop,
                 CallbackQueryHandler(edit_order, pattern=r"^lmret:edit_order$"),
+                back(back_from_review),
             ],
-            COUNTERPARTY: [MessageHandler(filters.TEXT & ~filters.COMMAND, counterparty), stop],
-            TRACK: [MessageHandler(filters.TEXT & ~filters.COMMAND, track), stop],
-            ORDER_NUMBER: [MessageHandler(filters.TEXT & ~filters.COMMAND, order_number), stop],
-            COUNT: [MessageHandler(filters.TEXT & ~filters.COMMAND, count), stop],
-            SEARCH: [MessageHandler(filters.TEXT & ~filters.COMMAND, search), stop],
-            PRODUCT: [CallbackQueryHandler(product, pattern=r"^lmret:product:\d+$"), stop],
-            CONDITION: [CallbackQueryHandler(condition, pattern=r"^lmret:condition:"), stop],
-            CHZ_PHOTO: [MessageHandler(filters.PHOTO, chz_photo), CallbackQueryHandler(chz_missing, pattern=r"^lmret:chz_missing$"), stop],
-            CHZ_CODE: [MessageHandler(filters.TEXT & ~filters.COMMAND, chz_code), stop],
-            EXTRA_PHOTO: [MessageHandler(filters.PHOTO, extra_photo), stop],
-            COMMENT: [MessageHandler(filters.TEXT & ~filters.COMMAND, comment), stop],
-            CONFIRM: [CallbackQueryHandler(save, pattern=r"^lmret:save$"), stop],
+            COUNTERPARTY: [MessageHandler(filters.TEXT & ~filters.COMMAND, counterparty), back(back_from_counterparty), stop],
+            TRACK: [MessageHandler(filters.TEXT & ~filters.COMMAND, track), back(back_from_track), stop],
+            ORDER_NUMBER: [MessageHandler(filters.TEXT & ~filters.COMMAND, order_number), back(back_from_order), stop],
+            COUNT: [MessageHandler(filters.TEXT & ~filters.COMMAND, count), back(back_from_count), stop],
+            SEARCH: [MessageHandler(filters.TEXT & ~filters.COMMAND, search), back(back_from_search), stop],
+            PRODUCT: [CallbackQueryHandler(product, pattern=r"^lmret:product:\d+$"), back(back_from_product), stop],
+            CONDITION: [CallbackQueryHandler(condition, pattern=r"^lmret:condition:"), back(back_from_condition), stop],
+            CHZ_PHOTO: [MessageHandler(filters.PHOTO, chz_photo), CallbackQueryHandler(chz_missing, pattern=r"^lmret:chz_missing$"), back(back_to_condition), stop],
+            CHZ_CODE: [MessageHandler(filters.TEXT & ~filters.COMMAND, chz_code), back(back_from_chz_code), stop],
+            EXTRA_PHOTO: [MessageHandler(filters.PHOTO, extra_photo), back(back_to_condition), stop],
+            COMMENT: [MessageHandler(filters.TEXT & ~filters.COMMAND, comment), back(back_from_comment), stop],
+            CONFIRM: [CallbackQueryHandler(save, pattern=r"^lmret:save$"), back(back_from_confirm), stop],
         },
         fallbacks=[stop],
     )

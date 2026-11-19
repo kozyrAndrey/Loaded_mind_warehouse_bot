@@ -19,6 +19,7 @@ from modules.marking.handlers import (
     trend_export_document_received,
     trend_export_start,
     duplicate_chz_start,
+    duplicate_chz_code_received,
     stock_codes_export_start,
     trend_unmarked_quantity_received,
     catalog_start,
@@ -66,6 +67,47 @@ class MarkingHandlerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(state, MARKING_DUPLICATE_CHZ_CODE)
         self.assertEqual(context.user_data["marking_duplicate_chz_size"], "75x120")
         self.assertIn("75×120", query.edit_message_text.await_args.args[0])
+
+    async def test_duplicate_codes_are_collected_across_messages(self):
+        message = SimpleNamespace(
+            text="(01)04670332742266(21)SERIAL1234567",
+            reply_text=AsyncMock(),
+        )
+        context = SimpleNamespace(
+            user_data={
+                "marking_duplicate_chz_size": "58x40",
+                "marking_duplicate_chz_items": [],
+            }
+        )
+
+        with patch("modules.marking.handlers.find_marking_product_info", return_value={"name": "Product"}):
+            state = await duplicate_chz_code_received(SimpleNamespace(message=message), context)
+
+        self.assertEqual(state, MARKING_DUPLICATE_CHZ_CODE)
+        self.assertEqual(len(context.user_data["marking_duplicate_chz_items"]), 1)
+        self.assertIn("Всего кодов: 1", message.reply_text.await_args.args[0])
+        callbacks = [
+            button.callback_data
+            for row in message.reply_text.await_args.kwargs["reply_markup"].inline_keyboard
+            for button in row
+        ]
+        self.assertIn("marking:duplicate_chz:generate", callbacks)
+
+    async def test_duplicate_code_is_not_added_twice(self):
+        code = "(01)04670332742266(21)SERIAL1234567"
+        message = SimpleNamespace(text=code, reply_text=AsyncMock())
+        context = SimpleNamespace(
+            user_data={
+                "marking_duplicate_chz_size": "58x40",
+                "marking_duplicate_chz_items": [{"raw_code": code, "product_info": {}}],
+            }
+        )
+
+        state = await duplicate_chz_code_received(SimpleNamespace(message=message), context)
+
+        self.assertEqual(state, MARKING_DUPLICATE_CHZ_CODE)
+        self.assertEqual(len(context.user_data["marking_duplicate_chz_items"]), 1)
+        self.assertIn("уже добавлен", message.reply_text.await_args.args[0])
 
     async def test_catalog_remains_manager_only(self):
         query = SimpleNamespace(answer=AsyncMock(), edit_message_text=AsyncMock())

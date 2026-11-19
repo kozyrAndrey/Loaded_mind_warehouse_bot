@@ -1,7 +1,13 @@
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+from pypdf import PdfReader, PdfWriter
 
 from modules.marking.duplicate_chz import (
     DuplicateChzError,
+    create_duplicate_chz_batch_pdf,
     draw_75x120_product_details,
     label_75x120_font_size,
     require_large_label_requisites,
@@ -29,6 +35,28 @@ class FakePdf:
 
 
 class DuplicateChzLabelTests(unittest.TestCase):
+    def test_batch_pdf_contains_one_page_per_code(self):
+        def create_page(raw_code, output_path, product_info=None):
+            writer = PdfWriter()
+            writer.add_blank_page(width=100, height=100)
+            with Path(output_path).open("wb") as output_file:
+                writer.write(output_file)
+
+        items = [
+            {"raw_code": "code-1", "product_info": {"name": "First"}},
+            {"raw_code": "code-2", "product_info": {"name": "Second"}},
+        ]
+        with TemporaryDirectory() as temp_dir:
+            output_path = Path(temp_dir) / "batch.pdf"
+            with patch("modules.marking.duplicate_chz.create_duplicate_chz_pdf", side_effect=create_page):
+                create_duplicate_chz_batch_pdf(items, output_path)
+
+            self.assertEqual(len(PdfReader(str(output_path)).pages), 2)
+
+    def test_batch_pdf_rejects_empty_code_list(self):
+        with self.assertRaisesRegex(DuplicateChzError, "ни одного кода"):
+            create_duplicate_chz_batch_pdf([], "unused.pdf")
+
     def test_large_label_requires_requisites_from_product(self):
         with self.assertRaisesRegex(DuplicateChzError, "Заказчик, Производитель"):
             require_large_label_requisites({})
