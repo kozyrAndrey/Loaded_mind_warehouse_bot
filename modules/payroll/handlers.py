@@ -41,6 +41,7 @@ from modules.payroll.google_sheets import (
     create_active_period,
     delete_bonus,
     delete_expense,
+    delete_penalty,
     delete_daily_kpi_row,
     delete_daily_report,
     find_employee_for_telegram_user,
@@ -48,6 +49,7 @@ from modules.payroll.google_sheets import (
     find_report_row,
     get_active_period,
     list_bonuses_in_period,
+    list_penalties,
     get_employee_by_id,
     get_employees,
     get_kpi_items,
@@ -158,6 +160,7 @@ from modules.payroll.report_automation import (
 ) = range(300, 356)
 
 CREATE_MANAGER_DATE = 356
+PENALTY_DELETE_SELECT = 357
 
 
 # ============================================================
@@ -182,7 +185,10 @@ def payroll_main_keyboard(manager=False, warehouse_manager=False):
     if manager:
         rows.extend(
             [
-                [InlineKeyboardButton("⚠️ Штраф", callback_data="pay:add_penalty")],
+                [
+                    InlineKeyboardButton("⚠️ Добавить штраф", callback_data="pay:add_penalty"),
+                    InlineKeyboardButton("🗑 Удалить штраф", callback_data="penalty:delete"),
+                ],
                 [InlineKeyboardButton("🎁 Премиальные", callback_data="pay:bonuses")],
                 [InlineKeyboardButton("🏖 Отпускные", callback_data="pay:vacations")],
                 [InlineKeyboardButton("🚚 Водители", callback_data="pay:drivers")],
@@ -3745,6 +3751,117 @@ async def expense_delete_confirmed(update: Update, context: ContextTypes.DEFAULT
 # ============================================================
 
 
+def format_penalty_line(penalty, index=None):
+    prefix = f"{index}. " if index is not None else ""
+    comment = str(penalty.get("comment", "") or "—")
+    if len(comment) > 80:
+        comment = comment[:77] + "..."
+    return (
+        f"{prefix}{penalty['date']} — {penalty['full_name']} — {money(penalty['amount'])}\n"
+        f"Тип: {penalty.get('penalty_type', '—') or '—'}\n"
+        f"Комментарий: {comment}\n"
+        f"Назначил: {penalty.get('assigned_by', '—') or '—'}"
+    )
+
+
+def penalty_delete_keyboard(penalties):
+    rows = []
+    for index, penalty in enumerate(penalties, start=1):
+        text = f"{index}. {penalty['date']} — {penalty['full_name']} — {money(penalty['amount'])}"
+        rows.append(
+            [InlineKeyboardButton(text[:60], callback_data=f"penaltydel:{penalty['penalty_id']}")]
+        )
+    rows.append([InlineKeyboardButton("⬅️ Назад", callback_data="section:payroll")])
+    rows.append([InlineKeyboardButton("❌ Отмена", callback_data="pay:cancel")])
+    return InlineKeyboardMarkup(rows)
+
+
+def penalty_delete_confirm_keyboard(penalty_id):
+    return InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("Да, удалить", callback_data=f"penaltydelconfirm:{penalty_id}")],
+            [InlineKeyboardButton("⬅️ Назад к списку", callback_data="penalty:delete")],
+            [InlineKeyboardButton("❌ Отмена", callback_data="pay:cancel")],
+        ]
+    )
+
+
+async def penalty_delete_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    context.user_data.clear()
+
+    current_employee = current_employee_or_none(update)
+    if not is_manager(current_employee):
+        await query.edit_message_text("Недостаточно прав.")
+        return ConversationHandler.END
+
+    penalties = list_penalties(limit=10)
+    if not penalties:
+        await query.edit_message_text(
+            "Штрафов пока нет.",
+            reply_markup=payroll_main_keyboard(manager=True),
+        )
+        return ConversationHandler.END
+
+    context.user_data["penalty_delete_items"] = {
+        penalty["penalty_id"]: penalty for penalty in penalties
+    }
+    await query.edit_message_text(
+        "Выберите штраф для удаления из последних 10 записей:",
+        reply_markup=penalty_delete_keyboard(penalties),
+    )
+    return PENALTY_DELETE_SELECT
+
+
+async def penalty_delete_selected(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+
+    penalty_id = query.data.replace("penaltydel:", "")
+    penalty = (context.user_data.get("penalty_delete_items") or {}).get(penalty_id)
+    if not penalty:
+        await query.edit_message_text(
+            "Штраф не найден в текущем списке.",
+            reply_markup=payroll_main_keyboard(manager=True),
+        )
+        return ConversationHandler.END
+
+    await query.edit_message_text(
+        "Удалить этот штраф без возможности восстановления?\n\n" + format_penalty_line(penalty),
+        reply_markup=penalty_delete_confirm_keyboard(penalty_id),
+    )
+    return PENALTY_DELETE_SELECT
+
+
+async def penalty_delete_confirmed(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+
+    current_employee = current_employee_or_none(update)
+    if not is_manager(current_employee):
+        await query.edit_message_text("Недостаточно прав.")
+        context.user_data.clear()
+        return ConversationHandler.END
+
+    penalty_id = query.data.replace("penaltydelconfirm:", "")
+    deleted = delete_penalty(penalty_id)
+    if not deleted:
+        await query.edit_message_text(
+            "Штраф не найден или уже удален.",
+            reply_markup=payroll_main_keyboard(manager=True),
+        )
+        context.user_data.clear()
+        return ConversationHandler.END
+
+    await query.edit_message_text(
+        "Штраф удален ✅\n\n" + format_penalty_line(deleted),
+        reply_markup=payroll_main_keyboard(manager=True),
+    )
+    context.user_data.clear()
+    return ConversationHandler.END
+
+
 async def penalty_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
@@ -4391,6 +4508,7 @@ def get_payroll_conversation_handler():
             CallbackQueryHandler(expense_view_start, pattern=r"^expense:view$"),
             CallbackQueryHandler(expense_delete_start, pattern=r"^expense:delete$"),
             CallbackQueryHandler(penalty_start, pattern=r"^pay:add_penalty$"),
+            CallbackQueryHandler(penalty_delete_start, pattern=r"^penalty:delete$"),
             CallbackQueryHandler(bonuses_menu_start, pattern=r"^pay:bonuses$"),
             CallbackQueryHandler(bonus_start, pattern=r"^bonus:add$"),
             CallbackQueryHandler(bonus_view_start, pattern=r"^bonus:view$"),
@@ -4594,6 +4712,12 @@ def get_payroll_conversation_handler():
             ],
             PENALTY_CONFIRM: [
                 CallbackQueryHandler(penalty_confirm_received, pattern=r"^penalty:confirm$"),
+                CallbackQueryHandler(payroll_cancel, pattern=r"^pay:cancel$"),
+            ],
+            PENALTY_DELETE_SELECT: [
+                CallbackQueryHandler(penalty_delete_selected, pattern=r"^penaltydel:"),
+                CallbackQueryHandler(penalty_delete_confirmed, pattern=r"^penaltydelconfirm:"),
+                CallbackQueryHandler(penalty_delete_start, pattern=r"^penalty:delete$"),
                 CallbackQueryHandler(payroll_cancel, pattern=r"^pay:cancel$"),
             ],
             PAYROLL_PERIOD_SELECT: [

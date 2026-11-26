@@ -1168,8 +1168,9 @@ def delete_bonus(bonus_id):
 
 def append_penalty(employee, penalty_date, penalty_category, penalty_type, comment, amount, created_by):
     ws = get_worksheet(PENALTIES_SHEET)
+    penalty_id = generate_id("penalty")
     ws.append_row([
-        generate_id("penalty"),
+        penalty_id,
         penalty_date,
         employee["employee_id"],
         employee["full_name"],
@@ -1180,6 +1181,58 @@ def append_penalty(employee, penalty_date, penalty_category, penalty_type, comme
         created_by,
         now_str(),
     ])
+    return penalty_id
+
+
+def penalty_record_from_row(record):
+    return {
+        "penalty_id": str(record.get("penalty_id", "")),
+        "employee_id": str(record.get("employee_id", "")),
+        "full_name": str(record.get("ФИО", "")),
+        "amount": safe_float(record.get("Сумма")),
+        "penalty_category": str(record.get("Категория штрафа", "")),
+        "penalty_type": str(record.get("Тип штрафа", "")),
+        "comment": str(record.get("Комментарий", "")),
+        "date": str(record.get("Дата", "")),
+        "assigned_by": str(record.get("Назначил", "")),
+        "created_at": str(record.get("Создано", "")),
+    }
+
+
+def list_penalties(limit=None):
+    penalties = [
+        penalty_record_from_row(record)
+        for record in records_from_worksheet(get_worksheet(PENALTIES_SHEET))
+        if record.get("penalty_id")
+    ]
+
+    def sort_key(item):
+        try:
+            return parse_date(item["date"])
+        except ValueError:
+            return datetime.min
+
+    penalties.sort(key=sort_key, reverse=True)
+    if limit:
+        return penalties[:limit]
+    return penalties
+
+
+def delete_penalty(penalty_id):
+    ws = get_worksheet(PENALTIES_SHEET)
+    values = ws.get_all_values()
+    if len(values) <= 1:
+        return None
+
+    headers = values[0]
+    for row_index, row in enumerate(values[1:], start=2):
+        data = dict(zip(headers, row))
+        if str(data.get("penalty_id", "")) != str(penalty_id):
+            continue
+        penalty = penalty_record_from_row(data)
+        ws.delete_rows(row_index)
+        return penalty
+    return None
 
 
 def get_reports_in_period(start_date, end_date):
