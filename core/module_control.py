@@ -184,7 +184,7 @@ CALLBACK_PREFIXES = {
         "editdelete:", "editfield:", "editkpi:", "editlunch:", "editnewdate:",
         "edittasks:", "edkpi:", "edshift:", "exemp:", "mgrdate:", "mgrwiz:",
         "penalty:", "penaltydel:", "penaltydelconfirm:", "penaltyphotos:",
-        "pngrp:", "pntype:", "pnemp:", "salemp:",
+        "pngrp:", "pntype:", "pntypedel:", "pntypedelconfirm:", "pnemp:", "salemp:",
     ),
     "schedule": ("section:schedule", "sch"),
     "consumables": ("section:consumables", "cons", "receipt:"),

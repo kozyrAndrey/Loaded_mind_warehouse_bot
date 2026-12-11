@@ -28,6 +28,7 @@ REPORTS_SHEET = "Ежедневные отчеты"
 MANAGER_REPORTS_SHEET = "Отчеты руководителя склада"
 EXPENSES_SHEET = "Расходы"
 PENALTIES_SHEET = "Штрафы"
+PENALTY_TYPES_SHEET = "Виды штрафов"
 BONUSES_SHEET = "Премиальные"
 KPI_SHEET = "KPI"
 PERIODS_SHEET = "Расчетные периоды"
@@ -116,7 +117,22 @@ PENALTY_HEADERS = [
     "Сумма",
     "Назначил",
     "Создано",
+    "telegram_chat_id",
+    "telegram_thread_id",
+    "telegram_message_ids",
 ]
+
+PENALTY_TYPE_HEADERS = [
+    "penalty_type_id",
+    "Категория",
+    "Название",
+    "Сумма",
+    "Сумма вручную",
+    "Создал",
+    "Создано",
+]
+
+OLD_PENALTY_HEADERS_WITH_CATEGORY = PENALTY_HEADERS[:10]
 
 BONUS_HEADERS = [
     "bonus_id",
@@ -323,6 +339,7 @@ def get_worksheet(title, rows=1000, cols=30):
         MANAGER_REPORTS_SHEET: MANAGER_REPORT_HEADERS,
         EXPENSES_SHEET: EXPENSE_HEADERS,
         PENALTIES_SHEET: PENALTY_HEADERS,
+        PENALTY_TYPES_SHEET: PENALTY_TYPE_HEADERS,
         BONUSES_SHEET: BONUS_HEADERS,
         KPI_SHEET: KPI_HEADERS,
         PERIODS_SHEET: PERIOD_HEADERS,
@@ -360,6 +377,16 @@ def ensure_penalty_headers(worksheet):
         return
 
     new_values = [PENALTY_HEADERS]
+
+    if first_row == OLD_PENALTY_HEADERS_WITH_CATEGORY:
+        for row in values[1:]:
+            padded = row + [""] * (len(OLD_PENALTY_HEADERS_WITH_CATEGORY) - len(row))
+            new_values.append(padded + ["", "", ""])
+
+        worksheet.clear()
+        end_col = column_letter(len(PENALTY_HEADERS))
+        worksheet.update(f"A1:{end_col}{len(new_values)}", new_values)
+        return
 
     if first_row == OLD_PENALTY_HEADERS_WITH_TYPE:
         for row in values[1:]:
@@ -503,6 +530,7 @@ def init_payroll_sheet():
     manager_reports_ws = get_worksheet(MANAGER_REPORTS_SHEET, rows=1000, cols=12)
     expenses_ws = get_worksheet(EXPENSES_SHEET, rows=1000, cols=12)
     penalties_ws = get_worksheet(PENALTIES_SHEET, rows=1000, cols=12)
+    penalty_types_ws = get_worksheet(PENALTY_TYPES_SHEET, rows=300, cols=7)
     bonuses_ws = get_worksheet(BONUSES_SHEET, rows=1000, cols=12)
     kpi_ws = get_worksheet(KPI_SHEET, rows=100, cols=6)
     periods_ws = get_worksheet(PERIODS_SHEET, rows=200, cols=10)
@@ -517,6 +545,7 @@ def init_payroll_sheet():
     ensure_headers(manager_reports_ws, MANAGER_REPORT_HEADERS)
     ensure_headers(expenses_ws, EXPENSE_HEADERS)
     ensure_penalty_headers(penalties_ws)
+    ensure_headers(penalty_types_ws, PENALTY_TYPE_HEADERS)
     ensure_headers(bonuses_ws, BONUS_HEADERS)
     ensure_headers(kpi_ws, KPI_HEADERS)
     ensure_headers(periods_ws, PERIOD_HEADERS)
@@ -1180,8 +1209,53 @@ def append_penalty(employee, penalty_date, penalty_category, penalty_type, comme
         safe_float(amount),
         created_by,
         now_str(),
+        "",
+        "",
+        "",
     ])
     return penalty_id
+
+
+def update_penalty_telegram_data(penalty_id, telegram_data):
+    ws = get_worksheet(PENALTIES_SHEET)
+    values = ws.get_all_values()
+    if len(values) <= 1:
+        return False
+    headers = values[0]
+    for row_index, row in enumerate(values[1:], start=2):
+        data = dict(zip(headers, row))
+        if str(data.get("penalty_id", "")) != str(penalty_id):
+            continue
+        data["telegram_chat_id"] = str(telegram_data.get("chat_id", "") or "")
+        data["telegram_thread_id"] = str(telegram_data.get("thread_id", "") or "")
+        data["telegram_message_ids"] = json.dumps(
+            [int(message_id) for message_id in telegram_data.get("message_ids", [])],
+            ensure_ascii=False,
+        )
+        end_col = column_letter(len(PENALTY_HEADERS))
+        ws.update(
+            f"A{row_index}:{end_col}{row_index}",
+            [[data.get(header, "") for header in PENALTY_HEADERS]],
+        )
+        return True
+    return False
+
+
+def parse_penalty_message_ids(value):
+    if isinstance(value, list):
+        raw_ids = value
+    else:
+        try:
+            raw_ids = json.loads(str(value or "[]"))
+        except (TypeError, ValueError, json.JSONDecodeError):
+            raw_ids = []
+    result = []
+    for message_id in raw_ids if isinstance(raw_ids, list) else []:
+        try:
+            result.append(int(message_id))
+        except (TypeError, ValueError):
+            continue
+    return result
 
 
 def penalty_record_from_row(record):
@@ -1196,6 +1270,9 @@ def penalty_record_from_row(record):
         "date": str(record.get("Дата", "")),
         "assigned_by": str(record.get("Назначил", "")),
         "created_at": str(record.get("Создано", "")),
+        "telegram_chat_id": str(record.get("telegram_chat_id", "")),
+        "telegram_thread_id": str(record.get("telegram_thread_id", "")),
+        "telegram_message_ids": parse_penalty_message_ids(record.get("telegram_message_ids", "")),
     }
 
 
@@ -1232,6 +1309,81 @@ def delete_penalty(penalty_id):
         penalty = penalty_record_from_row(data)
         ws.delete_rows(row_index)
         return penalty
+    return None
+
+
+def list_custom_penalty_types():
+    worksheet = get_worksheet(PENALTY_TYPES_SHEET)
+    result = []
+    for record in records_from_worksheet(worksheet):
+        penalty_type_id = str(record.get("penalty_type_id", "")).strip()
+        name = str(record.get("Название", "")).strip()
+        if not penalty_type_id or not name:
+            continue
+        manual_amount = str(record.get("Сумма вручную", "")).strip().lower() in {
+            "true", "1", "yes", "да",
+        }
+        result.append({
+            "penalty_type_id": penalty_type_id,
+            "category": str(record.get("Категория", "")).strip() or "Другое",
+            "name": name,
+            "amount": None if manual_amount else safe_float(record.get("Сумма")),
+            "manual_amount": manual_amount,
+            "needs_comment": True,
+            "show_in_menu": True,
+            "created_by": str(record.get("Создал", "")).strip(),
+            "created_at": str(record.get("Создано", "")).strip(),
+        })
+    return result
+
+
+def get_custom_penalty_type(penalty_type_id):
+    return next(
+        (
+            item for item in list_custom_penalty_types()
+            if item["penalty_type_id"] == str(penalty_type_id)
+        ),
+        None,
+    )
+
+
+def create_custom_penalty_type(category, name, amount, created_by, manual_amount=False):
+    category = str(category or "").strip()
+    name = str(name or "").strip()
+    if not category or not name:
+        raise ValueError("Категория и название вида штрафа обязательны.")
+    normalized_name = name.casefold()
+    if any(item["name"].casefold() == normalized_name for item in list_custom_penalty_types()):
+        raise ValueError("Вид штрафа с таким названием уже существует.")
+
+    penalty_type_id = generate_id("custom")
+    worksheet = get_worksheet(PENALTY_TYPES_SHEET)
+    worksheet.append_row([
+        penalty_type_id,
+        category,
+        name,
+        "" if manual_amount else money(amount),
+        str(bool(manual_amount)).upper(),
+        created_by,
+        now_str(),
+    ])
+    return penalty_type_id
+
+
+def delete_custom_penalty_type(penalty_type_id):
+    worksheet = get_worksheet(PENALTY_TYPES_SHEET)
+    values = worksheet.get_all_values()
+    if not values:
+        return None
+    headers = values[0]
+    for row_index, row in enumerate(values[1:], start=2):
+        padded = row + [""] * max(0, len(headers) - len(row))
+        record = dict(zip(headers, padded))
+        if str(record.get("penalty_type_id", "")) != str(penalty_type_id):
+            continue
+        deleted = get_custom_penalty_type(penalty_type_id)
+        worksheet.delete_rows(row_index)
+        return deleted
     return None
 
 
